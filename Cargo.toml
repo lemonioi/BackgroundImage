@@ -1,6 +1,6 @@
 [package]
 name = "background-image"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Alt+- 在鼠标位置弹出圆角背景图（Python 版 BackgroundImage 的 Rust 重写）"
 

@@ -69,6 +69,7 @@ struct State {
     minus_down: bool,
     last_click_hide: Option<Instant>,
     arg_image: Option<PathBuf>,
+    mouse_hook: Option<HHOOK>,
 }
 
 thread_local! {
@@ -286,6 +287,10 @@ fn show_at(st: &mut State, x: i32, y: i32) {
         );
     }
     st.visible = true;
+    if st.mouse_hook.is_none() {
+        st.mouse_hook =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) }.ok();
+    }
 }
 
 /// Alt+- ：以鼠标为中心（y 偏移 +38，与原版一致），钳制在鼠标所在屏工作区内。
@@ -303,6 +308,9 @@ fn show_at_cursor(st: &mut State) {
 fn hide(st: &mut State) {
     unsafe {
         let _ = ShowWindow(st.hwnd, SW_HIDE);
+        if let Some(hook) = st.mouse_hook.take() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
     }
     st.visible = false;
 }
@@ -590,6 +598,7 @@ fn main() {
                 minus_down: false,
                 last_click_hide: None,
                 arg_image,
+                mouse_hook: None,
             });
         });
 
@@ -606,25 +615,12 @@ fn main() {
             if !ok {
                 fatal("Shell_NotifyIcon NIM_ADD");
             }
-            // 启动气泡：确认程序已跑起来（图标可能被收进托盘溢出区）
-            if find_image(&st.arg_image).is_none() {
-                st.warned_missing = true;
-                balloon(
-                    st,
-                    "未找到背景图",
-                    "请把 bg.jpg 放到 exe 同目录的 image 文件夹里",
-                );
-            } else {
-                balloon(st, "BackgroundImage", "已启动，按 Alt+- 显示背景图");
-            }
         });
 
         // 低级钩子回调在本进程内，hMod 按文档传 NULL
         let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0)
             .unwrap_or_else(|_| fatal("SetWindowsHookExW keyboard"));
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0)
-            .unwrap_or_else(|_| fatal("SetWindowsHookExW mouse"));
-        log("钩子安装完成，进入消息循环");
+        log("键盘钩子安装完成，进入消息循环");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -634,7 +630,6 @@ fn main() {
         }
 
         let _ = UnhookWindowsHookEx(kb_hook);
-        let _ = UnhookWindowsHookEx(mouse_hook);
         with_state(|st| {
             tray_remove(st);
             let _ = DeleteObject(st.dib);
