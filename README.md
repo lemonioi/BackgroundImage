@@ -42,3 +42,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 图标由 `assets/lemon.svg` 渲染为多尺寸 `assets/lemon.ico`，
 经 `assets/app.rc` + windres 嵌入 exe；托盘图标与 exe 图标同源。
+
+## 设置
+
+托盘右键「设置」打开设置页：背景图路径、窗口宽高、圆角、不透明度、填充方式
+（拉伸/裁剪填满/完整显示）、热键录制与拦截、弹出偏移与方式（跟随鼠标/上次位置/
+屏幕居中）、托盘左键行为、自动隐藏、淡入淡出、边框宽与颜色、阴影、左键点击隐藏、
+开机自启。保存后立即生效，配置写入 exe 同目录 `config.ini`（可手动修改，改后重启生效）。
