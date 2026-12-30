@@ -32,7 +32,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_SET_VALUE, REG_SZ,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Controls::{BST_CHECKED, EM_SETREADONLY};
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST,
@@ -56,6 +59,7 @@ const ID_RESTART: usize = 1001;
 const ID_QUIT: usize = 1002;
 const TIMER_FADE: usize = 1;
 const TIMER_AUTOHIDE: usize = 2;
+const TIMER_PANEL: usize = 3;
 
 const MOD_ALT: u32 = 1;
 const MOD_CTRL: u32 = 2;
@@ -415,6 +419,9 @@ struct State {
     alpha: u8,
     fading_out: bool,
     hover_armed: bool,
+    panel_hwnd: Option<HWND>,
+    checked_hwnd: HWND,
+    checked_is_quicker: bool,
 }
 
 thread_local! {
@@ -774,6 +781,13 @@ fn show_at(st: &mut State, ix: i32, iy: i32) {
         let _ = GetCursorPos(&mut pt);
     }
     st.hover_armed = !point_in_image(st, pt);
+    st.panel_hwnd = None;
+    if st.cfg.hover_hide {
+        unsafe {
+            SetTimer(st.hwnd, TIMER_PANEL, 80, None);
+        }
+        check_panel_close(st);
+    }
     if (st.cfg.click_hide || st.cfg.hover_hide) && st.mouse_hook.is_none() {
         st.mouse_hook =
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) }.ok();
@@ -814,10 +828,98 @@ fn show_popup(st: &mut State) {
     }
 }
 
+/// 窗口是否属于 Quicker（进程名/类名/标题含 Quicker）。
+fn is_quicker_window(st: &mut State, hwnd: HWND) -> bool {
+    if hwnd == st.checked_hwnd {
+        return st.checked_is_quicker;
+    }
+    let mut result = false;
+    let mut name = String::new();
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                {
+                    name = String::from_utf16_lossy(&buf[..len as usize]);
+                }
+                let _ = CloseHandle(proc);
+            }
+        }
+        if name.to_ascii_lowercase().contains("quicker") {
+            result = true;
+        } else {
+            let mut cls = [0u16; 256];
+            let n = GetClassNameW(hwnd, &mut cls);
+            let cls = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+            let mut title = [0u16; 256];
+            let n = GetWindowTextW(hwnd, &mut title);
+            let title = String::from_utf16_lossy(&title[..n.max(0) as usize]);
+            if cls.to_ascii_lowercase().contains("quicker")
+                || title.to_ascii_lowercase().contains("quicker")
+            {
+                result = true;
+                name = format!("{cls}/{title}");
+            }
+        }
+    }
+    if result {
+        log(&format!("检测到 Quicker 面板窗口: {name}"));
+    }
+    st.checked_hwnd = hwnd;
+    st.checked_is_quicker = result;
+    result
+}
+
+/// Quicker 面板关闭后鼠标落在背景图上 -> 自动隐藏（原版 enterEvent 效果）。
+/// 显示期间每 80ms 检查一次（面板可能在鼠标不动时关闭），鼠标移动时也检查。
+fn check_panel_close(st: &mut State) {
+    if !st.visible || st.fading_out || !st.cfg.hover_hide {
+        return;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    if !point_in_image(st, pt) {
+        st.hover_armed = true;
+        return;
+    }
+    let under = unsafe { WindowFromPoint(pt) };
+    if under.is_invalid() {
+        return;
+    }
+    let root = unsafe { GetAncestor(under, GA_ROOT) };
+    if root.is_invalid() || root == st.hwnd {
+        return;
+    }
+    if is_quicker_window(st, root) {
+        st.panel_hwnd = Some(root);
+        return;
+    }
+    if let Some(panel) = st.panel_hwnd {
+        if root != panel {
+            log("Quicker 面板已关闭，自动隐藏背景图");
+            st.panel_hwnd = None;
+            hide(st);
+        }
+    }
+}
+
 fn actual_hide(st: &mut State) {
     unsafe {
         let _ = KillTimer(st.hwnd, TIMER_FADE);
         let _ = KillTimer(st.hwnd, TIMER_AUTOHIDE);
+        let _ = KillTimer(st.hwnd, TIMER_PANEL);
         let _ = ShowWindow(st.hwnd, SW_HIDE);
         if let Some(hook) = st.mouse_hook.take() {
             let _ = UnhookWindowsHookEx(hook);
@@ -826,6 +928,7 @@ fn actual_hide(st: &mut State) {
     st.visible = false;
     st.fading_out = false;
     st.alpha = 255;
+    st.panel_hwnd = None;
 }
 
 fn hide(st: &mut State) {
@@ -1057,6 +1160,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             st.hover_armed = true;
                         }
                     }
+                    check_panel_close(st);
                 });
             }
             _ => {}
@@ -1119,6 +1223,7 @@ unsafe extern "system" fn wnd_proc(
             match wparam.0 {
                 TIMER_FADE => with_state(|st| on_fade_timer(st)),
                 TIMER_AUTOHIDE => with_state(|st| hide(st)),
+                TIMER_PANEL => with_state(|st| check_panel_close(st)),
                 _ => None,
             };
             LRESULT(0)
@@ -1632,7 +1737,7 @@ fn open_settings() {
 
         check("左键点击隐藏", 16, 286, 130, IDC_CLICKHIDE);
         check("开机自启", 160, 286, 110, IDC_AUTOSTART);
-        check("鼠标移入窗口时隐藏", 286, 286, 190, IDC_HOVERHIDE);
+        check("移入/面板关闭后隐藏", 286, 286, 200, IDC_HOVERHIDE);
 
         label("配置保存在 exe 同目录 config.ini，保存后立即生效。", 16, 330, 420);
 
@@ -1848,6 +1953,9 @@ fn main() {
                 alpha: 255,
                 fading_out: false,
                 hover_armed: false,
+                panel_hwnd: None,
+                checked_hwnd: HWND::default(),
+                checked_is_quicker: false,
             });
         });
 
