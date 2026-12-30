@@ -56,7 +56,6 @@ const ID_RESTART: usize = 1001;
 const ID_QUIT: usize = 1002;
 const TIMER_FADE: usize = 1;
 const TIMER_AUTOHIDE: usize = 2;
-const SHADOW_PAD: i32 = 28;
 
 const MOD_ALT: u32 = 1;
 const MOD_CTRL: u32 = 2;
@@ -87,6 +86,8 @@ struct Config {
     border_width: i32,
     border_color: u32, // 0xRRGGBB
     shadow: bool,
+    shadow_px: i32,
+    hover_hide: bool,
     intercept: bool,
     tray_click: i32, // 0 切换显示 1 鼠标位置显示 2 打开设置
 }
@@ -112,6 +113,8 @@ impl Default for Config {
             border_width: 0,
             border_color: 0xFFFFFF,
             shadow: false,
+            shadow_px: 24,
+            hover_hide: true,
             intercept: false,
             tray_click: 0,
         }
@@ -131,6 +134,7 @@ impl Config {
         self.auto_hide_secs = self.auto_hide_secs.clamp(0, 3600);
         self.fade_ms = self.fade_ms.clamp(0, 2000);
         self.border_width = self.border_width.clamp(0, 20);
+        self.shadow_px = self.shadow_px.clamp(1, 64);
         self.tray_click = self.tray_click.clamp(0, 2);
         if self.hotkey_vk == 0 {
             self.hotkey_vk = 0xBD;
@@ -139,14 +143,14 @@ impl Config {
     }
     fn pad(&self) -> i32 {
         if self.shadow {
-            SHADOW_PAD
+            self.shadow_px + 6
         } else {
             0
         }
     }
     fn render_sig(&self) -> String {
         format!(
-            "{}x{} r{} o{} f{} bw{} bc{:06X} sh{}",
+            "{}x{} r{} o{} f{} bw{} bc{:06X} sh{} spx{}",
             self.width,
             self.height,
             self.radius,
@@ -154,7 +158,8 @@ impl Config {
             self.fit,
             self.border_width,
             self.border_color,
-            self.shadow
+            self.shadow,
+            self.shadow_px
         )
     }
 }
@@ -231,6 +236,8 @@ fn load_config() -> Config {
                     u32::from_str_radix(v.trim_start_matches('#'), 16).unwrap_or(cfg.border_color)
             }
             "shadow" => cfg.shadow = parse_bool(v),
+            "shadow_px" => cfg.shadow_px = num(cfg.shadow_px),
+            "hover_hide" => cfg.hover_hide = parse_bool(v),
             "intercept" => cfg.intercept = parse_bool(v),
             "tray_click" => cfg.tray_click = num(cfg.tray_click),
             _ => {}
@@ -257,7 +264,7 @@ fn save_config(cfg: &Config) -> bool {
          auto_hide_secs = {} ; 0=不自动隐藏\r\nfade_ms = {}\r\n\
          tray_click = {} ; 0=切换显示 1=鼠标位置显示 2=打开设置\r\n\r\n\
          [style]\r\n\
-         border_width = {}\r\nborder_color = #{:06X}\r\nshadow = {}\r\n",
+         border_width = {}\r\nborder_color = #{:06X}\r\nshadow = {}\r\nshadow_px = {} ; 阴影强弱（像素）\r\nhover_hide = {} ; 鼠标移入窗口时隐藏\r\n",
         cfg.image_path,
         cfg.width,
         cfg.height,
@@ -278,6 +285,8 @@ fn save_config(cfg: &Config) -> bool {
         cfg.border_width,
         cfg.border_color,
         cfg.shadow,
+        cfg.shadow_px,
+        cfg.hover_hide,
     );
     std::fs::write(config_path(), text).is_ok()
 }
@@ -405,6 +414,7 @@ struct State {
     mouse_hook: Option<HHOOK>,
     alpha: u8,
     fading_out: bool,
+    hover_armed: bool,
 }
 
 thread_local! {
@@ -568,7 +578,7 @@ fn fill_bits(st: &State, img: &RgbaImage) {
             // 阴影：图片外侧按距离衰减的黑色
             let mut shadow_a = 0f32;
             if cfg.shadow && d > 0.0 {
-                let t = (1.0 - d / pad as f32).clamp(0.0, 1.0);
+                let t = (1.0 - d / (cfg.shadow_px as f32 + 2.0)).clamp(0.0, 1.0);
                 shadow_a = t * t * 0.35 * opacity;
             }
             let out_a = a + shadow_a * (1.0 - a);
@@ -705,6 +715,15 @@ fn update_layered(st: &State) {
     }
 }
 
+fn point_in_image(st: &State, pt: POINT) -> bool {
+    match st.last_pos {
+        Some((x, y)) => {
+            pt.x >= x && pt.x < x + st.cfg.width && pt.y >= y && pt.y < y + st.cfg.height
+        }
+        None => false,
+    }
+}
+
 /// 在图片左上角 (ix, iy) 处显示（自动钳制到所在屏工作区）。
 fn show_at(st: &mut State, ix: i32, iy: i32) {
     ensure_image(st);
@@ -749,7 +768,13 @@ fn show_at(st: &mut State, ix: i32, iy: i32) {
         }
     }
     st.visible = true;
-    if st.cfg.click_hide && st.mouse_hook.is_none() {
+    // 悬停隐藏：光标已在窗口内时不立即触发，移出后再移入才隐藏
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    st.hover_armed = !point_in_image(st, pt);
+    if (st.cfg.click_hide || st.cfg.hover_hide) && st.mouse_hook.is_none() {
         st.mouse_hook =
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) }.ok();
     }
@@ -1009,13 +1034,33 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && wparam.0 as u32 == WM_LBUTTONDOWN {
-        with_state(|st| {
-            if st.visible && st.cfg.click_hide {
-                st.last_click_hide = Some(Instant::now());
-                hide(st);
+    if code == HC_ACTION as i32 {
+        match wparam.0 as u32 {
+            WM_LBUTTONDOWN => {
+                with_state(|st| {
+                    if st.visible && st.cfg.click_hide {
+                        st.last_click_hide = Some(Instant::now());
+                        hide(st);
+                    }
+                });
             }
-        });
+            WM_MOUSEMOVE => {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let pt = ms.pt;
+                with_state(|st| {
+                    if st.visible && st.cfg.hover_hide && !st.fading_out {
+                        if point_in_image(st, pt) {
+                            if st.hover_armed {
+                                hide(st);
+                            }
+                        } else {
+                            st.hover_armed = true;
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -1126,6 +1171,8 @@ const IDC_AUTOSTART: i32 = 2021;
 const IDC_DEFAULTS: i32 = 2022;
 const IDC_SAVE: i32 = 2023;
 const IDC_CANCEL: i32 = 2024;
+const IDC_SHADOW_PX: i32 = 2025;
+const IDC_HOVERHIDE: i32 = 2026;
 
 struct SettingsUi {
     hwnd: HWND,
@@ -1218,6 +1265,8 @@ fn fill_controls(hwnd: HWND, cfg: &Config) {
         &format!("#{:06X}", cfg.border_color),
     );
     set_check(hwnd, IDC_SHADOW, cfg.shadow);
+    set_text(dlg_item(hwnd, IDC_SHADOW_PX), &cfg.shadow_px.to_string());
+    set_check(hwnd, IDC_HOVERHIDE, cfg.hover_hide);
     set_check(hwnd, IDC_CLICKHIDE, cfg.click_hide);
     set_check(hwnd, IDC_AUTOSTART, cfg.autostart);
     SETTINGS.with(|s| {
@@ -1248,6 +1297,8 @@ fn read_controls(hwnd: HWND, base: &Config) -> Config {
     cfg.fade_ms = num(IDC_FADE, cfg.fade_ms);
     cfg.border_width = num(IDC_BORDER_W, cfg.border_width);
     cfg.shadow = get_check(hwnd, IDC_SHADOW);
+    cfg.shadow_px = num(IDC_SHADOW_PX, cfg.shadow_px);
+    cfg.hover_hide = get_check(hwnd, IDC_HOVERHIDE);
     cfg.click_hide = get_check(hwnd, IDC_CLICKHIDE);
     cfg.autostart = get_check(hwnd, IDC_AUTOSTART);
     SETTINGS.with(|s| {
@@ -1279,7 +1330,8 @@ fn save_settings(hwnd: HWND) {
     with_state(|st| {
         let size_changed = st.cfg.width != cfg.width
             || st.cfg.height != cfg.height
-            || st.cfg.shadow != cfg.shadow;
+            || st.cfg.shadow != cfg.shadow
+            || st.cfg.shadow_px != cfg.shadow_px;
         st.cfg = cfg;
         st.warned_missing = false;
         if size_changed {
@@ -1287,13 +1339,14 @@ fn save_settings(hwnd: HWND) {
         } else {
             st.loaded_sig.clear();
         }
-        if !st.cfg.click_hide {
+        if !st.cfg.click_hide && !st.cfg.hover_hide {
             if let Some(hook) = st.mouse_hook.take() {
                 unsafe {
                     let _ = UnhookWindowsHookEx(hook);
                 }
             }
         }
+        ensure_image(st); // 保存后立即渲染好，下次弹出无加载延迟
         if st.visible {
             if let Some((x, y)) = st.last_pos {
                 st.alpha = 255;
@@ -1572,10 +1625,14 @@ fn open_settings() {
         edit(76, 244, 56, IDC_BORDER_W);
         label("边框颜色", 144, 244, 70);
         button("#FFFFFF", 218, 242, 90, IDC_BORDER_COLOR);
-        check("阴影", 324, 244, 70, IDC_SHADOW);
+        check("阴影", 324, 244, 56, IDC_SHADOW);
+        label("强弱", 384, 244, 36);
+        edit(422, 244, 40, IDC_SHADOW_PX);
+        label("px", 466, 244, 24);
 
         check("左键点击隐藏", 16, 286, 130, IDC_CLICKHIDE);
         check("开机自启", 160, 286, 110, IDC_AUTOSTART);
+        check("鼠标移入窗口时隐藏", 286, 286, 190, IDC_HOVERHIDE);
 
         label("配置保存在 exe 同目录 config.ini，保存后立即生效。", 16, 330, 420);
 
@@ -1790,13 +1847,16 @@ fn main() {
                 mouse_hook: None,
                 alpha: 255,
                 fading_out: false,
+                hover_armed: false,
             });
         });
 
         with_state(|st| {
             create_canvas(st);
-            let img = placeholder(&st.cfg);
-            fill_bits(st, &img);
+            // 启动时就把图片解码渲染好，首次弹出直接显示、无加载过程
+            st.warned_missing = true; // 预加载阶段不弹气泡
+            ensure_image(st);
+            st.warned_missing = false;
             let mut ok = tray_add(st);
             for _ in 0..5 {
                 if ok {
